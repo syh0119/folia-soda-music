@@ -187,7 +187,7 @@ export default function activate(folium) {
     ],
   });
 
-  const cfg = () => Object.assign({}, DEFAULTS, section.params.get() || {});
+  const cfg = () => Object.assign({}, DEFAULTS, section.settings.get() || {});
   /** 设置里的地址还是本机那台时，用 main 报上来的真实端口（端口可能被改过） */
   const base = () => {
     const s = String(cfg().server || DEFAULTS.server).replace(/\/+$/, '');
@@ -236,18 +236,18 @@ export default function activate(folium) {
    * 不依赖服务端读宿主配置：启动时对齐一次，之后每次改动都推。
    */
   const pushTrial = () => {
-    const v = !!(section.params.get() || {}).trialDetect;
+    const v = !!(section.settings.get() || {}).trialDetect;
     return apiFetch('/api/settings', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ trialDetect: v }),
     }).catch(() => { });
   };
-  section.params.subscribe(() => { pushTrial(); });
+  section.settings.onChange(() => { pushTrial(); });
   // 服务刚起时可能还没 listen：退避重试 8 次
   (async () => {
     for (let i = 0; i < 8; i++) {
-      const v = !!(section.params.get() || {}).trialDetect;
+      const v = !!(section.settings.get() || {}).trialDetect;
       try {
         await apiFetch('/api/settings', {
           method: 'POST',
@@ -809,7 +809,7 @@ export default function activate(folium) {
   function applyFrameRateCap(v) {
     let value;
     if (v === undefined) {
-      const cur = section.params.get() || {};
+      const cur = section.settings.get() || {};
       if (cur.vsync !== false) {
         value = 'off';                       // 垂直同步 → 跟随显示器（Folia 的 off 就是原生 rAF）
       } else {
@@ -868,9 +868,9 @@ export default function activate(folium) {
 
   // 只在用户**改过**这两项时才应用 —— 否则一启动就把用户在 Folia 自带设置里调好的帧率覆盖掉了。
   try {
-    const snap = () => { const v = section.params.get() || {}; return JSON.stringify([v.vsync, v.frameRate]); };
+    const snap = () => { const v = section.settings.get() || {}; return JSON.stringify([v.vsync, v.frameRate]); };
     let lastKey = snap();
-    section.params.subscribe(() => {
+    section.settings.onChange(() => {
       const key = snap();
       if (key === lastKey) return;
       lastKey = key;
@@ -944,7 +944,7 @@ export default function activate(folium) {
         try { requestAnimationFrame(tick); } catch (e) { resolve(out); }
       });
 
-      const cfgNow = section.params.get() || {};
+      const cfgNow = section.settings.get() || {};
       const curSet = cfgNow.vsync !== false ? '垂直同步（跟随显示器）' : ((cfgNow.frameRate || 0) + ' fps');
       const lines = [];
 

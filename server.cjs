@@ -2985,7 +2985,7 @@ async function start(opts = {}) {
   } else if (opts.embedded) {
     // 内嵌进宿主却拿不到 paths：绝不能退回去写模组目录（会让模组授权摘要失配），
     // 也不能写一个没申报过的目录 —— 直接报错，让模组面板把这条原因显示出来。
-    throw new Error('宿主没有提供 api.storage.paths（需要 Folium 1.5 / Folia 0.7.20+），拒绝在没有申报的目录里落盘');
+    throw new Error('宿主没有提供 api.storage.paths（需要 Folium 1.6 / Folia 0.7.21+），拒绝在没有申报的目录里落盘');
   } else if (opts.dataDir) {
     FALLBACK_ROOT = path.resolve(opts.dataDir);
   }

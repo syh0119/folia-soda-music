@@ -16,5 +16,5 @@
   "experimental": [
     "omni.providers"
   ],
-  "folia": ">=0.7.20 <0.8.0"
+  "folia": ">=0.7.21"
 }

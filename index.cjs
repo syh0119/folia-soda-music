@@ -4,7 +4,7 @@
  * 把原本要单独跑的 folia-soda 服务端**内嵌进模组**：
  *   · activate 时在 Folia 主进程里起一个本机 HTTP 服务（默认 127.0.0.1:4533）
  *   · Folia 的 Navidrome 通道照旧连它 —— 所以 NAVI 页签的配置完全不用改
- *   · 禁用 / 重载 / 退出时经 api.lifecycle.onDeactivate 关掉
+ *   · 禁用 / 重载 / 退出时经 api.onDispose 关掉
  *
  * 文件目录：**绝不能落在模组目录里** ——
  * Folia 的模组授权绑定「模组目录的内容摘要」，往里面写一个字节都会摘要失配、
@@ -44,7 +44,7 @@ function makeResolvePaths(api) {
   const st = api && api.storage;
   return () => {
     if (!st || !st.paths) {
-      throw new Error('宿主没有 api.storage.paths —— 需要 Folium 1.5 / Folia 0.7.20 及以上；本模组不再回退到未申报的目录');
+      throw new Error('宿主没有 api.storage.paths —— 需要 Folium 1.6 / Folia 0.7.21 及以上；本模组不再回退到未申报的目录');
     }
     return { data: st.paths.data, cache: st.paths.cache };
   };
@@ -229,7 +229,7 @@ module.exports = function activate(api) {
 
   boot();
 
-  api.lifecycle.onDeactivate(() => {
+  api.onDispose(() => {
     try { if (handle) handle.stop(); } catch (e) { }
     handle = null;
   });
