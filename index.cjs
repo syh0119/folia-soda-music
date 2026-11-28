@@ -59,6 +59,19 @@ module.exports = function activate(api) {
 
   const safe = (fn, fallback) => { try { return fn(); } catch (e) { return fallback; } };
 
+  /**
+   * 放行宿主对本机回环地址的媒体 / 封面请求。
+   *
+   * 本模组的服务端**故意不发 CORS 头**（安全设计：不让任意网页读回环上的数据），
+   * 所以宿主要跨域取回环音频 / 封面，就必须靠这条放行规则（Folium 2 音源模组才有 api.media）。
+   * 主机名只能写 IP：`127.0.0.1` 合规，`localhost` 不在宿主的白名单语法里。
+   */
+  try {
+    if (api.media && typeof api.media.allow === 'function') {
+      api.media.allow({ hosts: ['127.0.0.1'], resourceTypes: ['media', 'xhr', 'image'] });
+    }
+  } catch (e) { }
+
   async function boot() {
     if (starting) return;
     starting = true;

@@ -1,18 +1,26 @@
 /**
- * 汽水音乐 → Folia 音源（Folium 模组 · Navidrome 通道）
+ * 汽水音乐 → Folia 音源（Folium 2 音源架构 + Navidrome 通道）
  * =============================================================================
- * 作用：模组在 main 里跑一个本地 OpenSubsonic 服务，Folia 书库的「Navidrome（NAVI）」页签连它。
- *       歌单 / 专辑 / 歌手 / 收藏 / 搜索 / 播放 / 逐字歌词全部走标准协议。
+ * 作用：模组在 main 里跑一个本地 OpenSubsonic 服务，两条通道同时可用：
+ *   ① Folium 2 音源（folium.sources.register，id = 'soda'）
+ *      —— 首页音源切换器里能选到「汽水音乐」，能搜索 / 播放 / 出逐字歌词；
+ *   ② 书库的「Navidrome（NAVI）」页签
+ *      —— 歌单 / 专辑 / 歌手 / 收藏 / 随机播放照旧走标准协议。
  *
- * ⚠️ **不再注册 omni.providers 音源**（2.3.3 起）。原因：一旦成为「当前在线音源」，
- *    书库的「歌单」页签就会按 provider 渲染它没实现的 歌单/电台/专辑 板块，变成灰的、点不动；
- *    而音源切换器又挂在那页签里，用户看起来就像「切不回去了」。宿主还会在恢复会话时
- *    把激活音源对齐到上次那首歌的 provider —— 于是一启用模组就自动切成汽水。
- *    现在只走 Navidrome 通道：没有灰页签，也不改宿主的音源选择。
+ * ⚠️ 2.3.9 起改用 Folium 2 的正式音源架构（`folium.sources.register`），
+ *    不再走 Folium 1 的实验接口 `omni.providers`：
+ *      · omni.providers 是实验接口，契约随时会变；更要命的是宿主只认**自己铸造的
+ *        歌曲 ref**（`song-<base36>`），模组自造的 ref 会被 `folium.playback.enqueue`
+ *        拒绝（song-ref-required），续播根本没法把歌塞进队列。
+ *      · Folium 2 的 sources 有正式契约（search@1 / songs@1 / playback.audio@1 /
+ *        lyrics@1），宿主负责铸造 ref：续播改用 `folium.omni.resolveSongs`
+ *        按（source + id）换出带 ref 的歌曲 DTO 就行，不用再注册实验 provider、
+ *        也不用再去抢宿主的「当前音源」。
  *
- * 接口依据：folia-major 的 src/mods/folium/contract.ts
+ * 接口依据：folia-major 的 src/mods/folium/contract.ts 与 sources/contract.ts
  *   - folium.net.fetch(url, init) → { ok, status, headers, text(), json() }（json 是同步的！）
- *   - 歌词走 Subsonic 的 getLyrics / getLyricsBySongId（enhanced-lrc + cueLine）
+ *   - folium.sources.register(def) → handle（契约要求在第一个 await 之前注册）
+ *   - folium.omni.resolveSongs([{ source, id }]) → 用宿主 id 换带 ref 的歌曲 DTO
  */
 'use strict';
 
@@ -51,6 +59,122 @@ export default function activate(folium) {
    */
   let connReadyResolve = null;
   const connReady = new Promise((resolve) => { connReadyResolve = resolve; });
+
+  /**
+   * Folium 2 音源注册（**必须在本 activate 的第一个 await 之前**）。
+   *
+   * 为什么 2.3.9 起才走这条路：见文件头。Folium 1 时代用的是实验接口
+   * `folium.experimental['omni.providers']`，它的歌曲 ref 是模组自造的
+   * （`online:<providerId>:<mediaId>`），宿主根本不认 —— 现在宿主自己铸造 ref，
+   * 所以注册正式音源、由宿主解析，续播才有可能。
+   */
+  // 老宿主没有 Folium 2 的 sources 接口（清单已要求 Folia 0.8.0 及以上，这里只是给个明确报错）
+  if (!folium.sources || typeof folium.sources.register !== 'function') {
+    throw new Error('宿主没有 Folium 2 音源接口（folium.sources.register）—— 需要 Folia 0.8.0 及以上');
+  }
+  /**
+   * 宿主给的音质档位 → 我们能兑现的档位。
+   *
+   * ⚠️ 契约只认这五个值：standard / high / ultra / lossless / hires。
+   *    服务端按自己的顺序（lossless → hi_res → spatial → …）挑最好的一档，
+   *    我们无法逐曲确认实际码率，所以拿不准的一律回报 'high'。
+   */
+  const AUDIO_QUALITY_OF = {
+    standard: 'standard',
+    high: 'high',
+    ultra: 'lossless',
+    lossless: 'lossless',
+    hires: 'hires',
+  };
+
+  folium.sources.register({
+    id: 'soda',
+    displayName: { 'zh-CN': '汽水音乐', en: 'Soda Music' },
+    shortName: { 'zh-CN': '汽水', en: 'Soda' },
+    mark: { letter: '汽', color: '#ff6a3d' },
+
+    /** 音源是否可用：服务在模组里一直开着，具体连不上由各能力自己报更细的错 */
+    getAvailability: () => ({ configured: true }),
+
+    /** 把异常翻译成宿主认得的失败形态（宿主用它决定给用户看什么） */
+    describeFailure: (operation, error) => ({
+      case: 'no-audio',
+      message: String((error && error.message) || ''),
+    }),
+
+    capabilities: {
+      'search@1': {
+        searchSongs: async (query, limit, offset) => {
+          const n = Math.max(1, Number(limit) || 20);
+          const off = Math.max(0, Number(offset) || 0);
+          try {
+            const b = await call('search3',
+              'query=' + encodeURIComponent(String(query || '')) +
+              '&songCount=' + n + '&songOffset=' + off +
+              '&albumCount=0&artistCount=0');
+            const songs = (b.searchResult3 && b.searchResult3.song) || [];
+            return { items: songs.map(toSong), total: songs.length, hasMore: songs.length >= n };
+          } catch (e) {
+            say('搜索失败: ' + e.message);
+            return { items: [], total: 0, hasMore: false };
+          }
+        },
+      },
+
+      'songs@1': {
+        getSong: async (id) => {
+          try {
+            const b = await call('getSong', 'id=' + encodeURIComponent(String(id)));
+            return b.song ? toSong(b.song) : null;
+          } catch (e) {
+            say('取歌失败: ' + e.message);
+            return null;
+          }
+        },
+        // ⚠️ 同步成员（宿主在画行时直接读），不能写成 async
+        getAvailability: (song) => ({ state: 'playable' }),
+      },
+
+      'playback.audio@1': {
+        // 从低到高。服务端自己按「无损优先」的顺序挑能拿到的最好一档。
+        audioQualityLevels: ['standard', 'high', 'lossless', 'hires'],
+        audioQualityNotice: {
+          'zh-CN': '音质由本机音源服务实际返回的档位决定（VIP 账号才有无损）。',
+          en: 'The quality actually returned depends on the local source service (lossless needs VIP).',
+        },
+        getAudioSource: async (song, quality) => {
+          const id = String((song && song.id) || '');
+          if (!id) return null;
+          return {
+            url: base() + '/rest/stream?' + auth() + '&id=' + encodeURIComponent(id),
+            quality: AUDIO_QUALITY_OF[quality] || 'high',
+            expiresAt: Date.now() + 30 * 60 * 1000,
+          };
+        },
+      },
+
+      'lyrics@1': {
+        getLyrics: async (song) => {
+          if (!cfg().lyrics) return null;
+          try {
+            const r = await apiFetch('/api/lyrics?id=' + encodeURIComponent(String((song && song.id) || '')),
+              { timeoutMs: 25000 });
+            if (!r.ok) return null;
+            const j = r.json();
+            if (!j || !j.ok || !j.text) return null;
+            // KRC 逐字歌词：同一段原文同时作为行轨与逐字轨交给宿主，宿主按自己的解析器处理
+            // （对照上游内置汽水音源 sources/qishui 的做法：KRC 时 main 与 wordByWord 指向同一轨）。
+            const track = { format: j.format === 'krc' ? 'krc' : 'lrc', text: j.text };
+            return j.format === 'krc' ? { main: track, wordByWord: track } : { main: track };
+          } catch (e) {
+            say('歌词获取失败: ' + e.message);
+            return null;
+          }
+        },
+      },
+    },
+  });
+
   (async () => {
     for (let i = 0; i < 150; i += 1) {
       try {
@@ -108,11 +232,10 @@ export default function activate(folium) {
     label: { 'zh-CN': '汽水音乐', en: 'Soda Music' },
     description: {
       'zh-CN': '音源服务已内置在本模组里（main 启动时自动拉起），这里只调连接参数，改完即时生效。\n' +
-        '本模组只走书库的「Navidrome」（NAVI）页签 —— 不注册首页音源切换器里的在线音源，' +
-        '所以不会出现「歌单页签变灰、切不回去」的情况。\n' +
-        '汽水的歌单 / 专辑 / 歌手 / 收藏都在 NAVI 页签里：它连的就是这个服务，' +
-        '而且把切换器切回网易云之类的音源也不会消失。',
-      en: 'The source server is bundled in this mod (started by main). Use the library\'s Navidrome tab to browse playlists / albums / artists.',
+        '本模组同时提供两条通道：① Folium 2 音源「汽水音乐」（在首页音源切换器里，可搜索 / 播放 / 出逐字歌词）；' +
+        '② 书库的「Navidrome」（NAVI）页签（歌单 / 专辑 / 歌手 / 收藏）。\n' +
+        '两条通道连的是同一个本机服务；把音源切换器切回网易云之类的音源，NAVI 页签也不会消失。',
+      en: 'The source server is bundled in this mod (started by main). Two channels: the Folium 2 source "Soda Music" (search / play / word-by-word lyrics) and the library\'s Navidrome tab (playlists / albums / artists).',
     },
     settings: [
       {
@@ -271,59 +394,30 @@ export default function activate(folium) {
     return b;
   }
 
-  const toSong = (s) => ({
-    id: String(s.id),
-    title: s.title || '未知曲目',
-    artists: String(s.artist || '').split(/\s*\/\s*/).filter(Boolean),
-    album: s.album || undefined,
-    coverUrl: s.coverArt
+  /**
+   * 把 Subsonic 的 song 转成 Folium 2 音源的歌曲 DTO。
+   *
+   * ⚠️ artists 必须是 `{ id, name }` 对象数组（不能是字符串数组），album 必须是对象
+   *    `{ id, name, coverUrl? }` —— 否则宿主会把这首歌整个丢掉
+   *    （上游 sourceDtos.ts 的 namedRefs / toHostSong）。
+   */
+  const toSong = (s) => {
+    const id = String(s.id);
+    const cover = s.coverArt
       ? coverBase() + '/rest/getCoverArt?' + auth() + '&id=' + encodeURIComponent(s.coverArt) + '&size=600'
-      : undefined,
-    durationMs: (Number(s.duration) || 0) * 1000,
-  });
-
-  // ---------------------------------------------------------------- 注册音源
-  // 续播离不开它：宿主只会解析「自己发出去的 ref」，模组造不出可用 ref；
-  // 把这些歌追加进队列的唯一办法就是让它们属于一个已注册的 provider。
-  // 代价是它可能被宿主选成「当前在线音源」（会话恢复时会对齐到上次那首歌的来源），
-  // 那种状态下书库「歌单」页签会按 provider 渲染未实现的板块而变灰 —— 所以下面有 autoReleaseProvider()。
-  folium.experimental['omni.providers'].register({
-    id: 'soda',
-    displayName: '汽水音乐',
-    shortName: '汽水',
-
-    async search(query, page) {
-      const b = await call('search3',
-        'query=' + encodeURIComponent(query) +
-        '&songCount=' + page.limit + '&songOffset=' + page.offset +
-        '&albumCount=0&artistCount=0');
-      const songs = (b.searchResult3 && b.searchResult3.song) || [];
-      return { items: songs.map(toSong), hasMore: songs.length >= page.limit };
-    },
-
-    async getSong(id) {
-      const b = await call('getSong', 'id=' + encodeURIComponent(id));
-      return b.song ? toSong(b.song) : null;
-    },
-
-    async getAudioUrl(song) {
-      return { url: base() + '/rest/stream?' + auth() + '&id=' + encodeURIComponent(song.id) };
-    },
-
-    async getLyrics(song) {
-      if (!cfg().lyrics) return null;
-      try {
-        const r = await apiFetch('/api/lyrics?id=' + encodeURIComponent(song.id), { timeoutMs: 25000 });
-        if (!r.ok) return null;
-        const j = r.json();
-        if (!j || !j.ok || !j.text) return null;
-        return { main: { format: j.format === 'krc' ? 'krc' : 'lrc', text: j.text } };
-      } catch (e) {
-        say('歌词获取失败: ' + e.message);
-        return null;
-      }
-    },
-  });
+      : undefined;
+    const names = String(s.artist || '').split(/\s*\/\s*/).map((x) => x.trim()).filter(Boolean);
+    const albumName = s.album ? String(s.album).trim() : '';
+    const albumId = s.albumId ? String(s.albumId) : (id + '#album');
+    return {
+      id,
+      title: s.title || '未知曲目',
+      artists: names.map((name, i) => ({ id: id + '#artist' + i, name })),
+      album: albumName ? { id: albumId, name: albumName, coverUrl: cover } : undefined,
+      coverUrl: cover,
+      durationMs: (Number(s.duration) || 0) * 1000,
+    };
+  };
 
   // ---------------------------------------------------------------- 命令（显示在模组面板里，带执行按钮）
   folium.registries.commands.register({
@@ -378,65 +472,14 @@ export default function activate(folium) {
   });
 
 
-  /**
-   * 启动时检查「当前在线音源」是不是被宿主对齐成了汽水。
-   *
-   * 为什么会是汽水：宿主恢复上次会话时，会把当前音源对齐到那首歌的 provider
-   * （`[Session] Aligning active provider to restored song provider`）。续播追加的歌就是
-   * 本 provider 的，所以下次启动很容易落到「当前音源 = 汽水」。
-   *
-   * 一旦是汽水，书库「歌单」页签会按 provider 渲染它没实现的 歌单/电台/专辑 → 变灰、点不动。
-   * ⚠️ 宿主的「当前音源」是**运行时内存状态**，没有给模组开放 setter（internals 里只有
-   *    playback / appView / visualizerSettings / themeSettings / lyricSettings 五个 store，
-   *    `internals.omni` 是只读的 provider 服务）。所以这里只能：能改就当场改，改不了就明确
-   *    提示用户去首页右下角的音源切换器点回网易云（一次点击，当场恢复）。
-   */
-  const autoReleaseProvider = () => {
-    try {
-      if (typeof localStorage === 'undefined') return;
-      const stored = localStorage.getItem('active_online_provider_id');
-      if (stored !== PROVIDER_ID) return;
-
-      let live = false;
-      try {
-        const it = folium.internals || {};
-        const cands = [
-          it.omni,
-          it.stores && it.stores.omni,
-          it.stores && it.stores.onlineProviders,
-          it.stores && it.stores.providerSettings,
-        ].filter(Boolean);
-        for (const c of cands) {
-          const st = (typeof c.getState === 'function' ? c.getState() : c);
-          if (st && typeof st.setActiveProviderId === 'function') { st.setActiveProviderId('netease'); live = true; break; }
-        }
-      } catch (e) { }
-
-      // localStorage 只管下次启动（下次宿主仍会按恢复的歌重新对齐），但留着比坏着好
-      try { localStorage.setItem('active_online_provider_id', 'netease'); } catch (e) { }
-
-      if (live) {
-        say('当前音源已被宿主对齐成汽水，已自动交还网易云');
-        try { folium.ui.toast('汽水音乐：已自动把当前音源交还网易云，书库「歌单」页签可正常使用。', { type: 'info', durationMs: 8000 }); } catch (e) { }
-      } else {
-        say('当前音源被宿主对齐成汽水（书库歌单页签会变灰）—— 本模组无法从代码里改宿主的音源选择');
-        try {
-          folium.ui.toast('汽水音乐：当前音源是汽水，书库「歌单」页签会变灰。' +
-            '去首页右下角的音源切换器点回「网易云」即可恢复（每次启动一次）。',
-            { type: 'info', durationMs: 15000 });
-        } catch (e) { }
-      }
-    } catch (e) { }
-  };
-
   // ============================================================ 无限续播（追队列版）
   // 第一版用的是 Folia 的私人 FM：接管 omni.getPersonalFm + setIsFmMode(true)。
   // 续播有了，但 FM 模式会把播放页的「队列」页签换成「电台」面板 —— 用户要看队列列表。
   //
   // 这版改为自己盯播放队列（不开 FM）：
-  //   · 每 10 秒读一次 playback store（playQueue + currentSong）
-  //   · 「当前之后剩 ≤ 2 首」时，把汽水推荐直接追加进 playQueue（去重）
-  // 不碰 omni、不碰 isFmMode，队列页签保持原样。仍然需要 internals（folia 版本范围）。
+  //   · 每 10 秒读一次播放队列（公开的 folium.playback.getQueue）
+  //   · 「当前之后剩 ≤ 2 首」时，把汽水推荐按**宿主铸的 ref** 追加进队列（去重）
+  // 不碰 omni、不碰 isFmMode，队列页签保持原样；全程只用公开接口，不需要 internals。
   //
   // 续播**跟着当前歌单走**：Folia 的书库走标准 Navidrome 通道，client 不在那条路上，
   // 拿不到「用户点的是哪个歌单」，所以把 currentSong 的 id 交给服务端反查它属于哪个歌单，
@@ -496,71 +539,67 @@ export default function activate(folium) {
 
   /**
    * 往播放队列追加。
-   * 优先用宿主**公开 API**：`folium.playback.enqueue({ ref })`（song DTO 的 ref 形如
-   * `online:<providerId>:<mediaId>`，见宿主 `sourceRef` 的序列化）。它需要 `playback.control` 权限。
-   * 公开 API 不可用、或一首都没被接受时，才退回读取宿主 playback store 的 `setPlayQueue`。
    *
-   * ⚠️ 退回路径依赖 `folium.internals`（非公开接口，已在 README 里申报），
-   *    所以清单里仍有 `folia` 版本范围；等到 `folium.playback.enqueue` 在实测中稳定后可以整段删掉。
+   * ⚠️ 宿主只认**自己铸造的 ref**（`song-<base36>`）：`folium.playback.enqueue` 收到
+   *    模组自造的 ref 会抛 `song-ref-required: pass a song DTO that came from the host`。
+   *    Folium 1 时代这里是自造 `online:<providerId>:<mediaId>`，现在必须让宿主来铸：
+   *    用 `folium.omni.resolveSongs([{ source, id }])` 按（音源 + 我们的曲目 id）解析，
+   *    拿到带 ref 的歌曲 DTO 再 enqueue。
+   *    自己模组注册的音源解析**不计入**宿主的配额上限（上游 omni/service.ts 的 ownSources）。
+   *
+   * 解析不出来（not-found / unsupported / failed）就跳过这一首，
+   * 不能抛异常打断整个续播循环。
    */
-  function hostPlaybackStore() {
+  async function enqueueViaPublicApi(song) {
     try {
-      const internals = folium.internals;
-      const pb = internals && internals.stores && internals.stores.playback;
-      return (pb && typeof pb.getState === 'function') ? pb : null;
-    } catch (e) { return null; }
-  }
-  function enqueueViaPublicApi(song) {
-    try {
+      const id = String((song && song.id) || '');
+      if (!id) return false;
+      const omni = folium.omni;
+      if (!omni || typeof omni.resolveSongs !== 'function') return false;
+      const res = await omni.resolveSongs([{ source: PROVIDER_ID, id }]);
+      const hit = Array.isArray(res) ? res.find((r) => r && r.status === 'found' && r.song) : null;
+      if (!hit || !hit.song || !hit.song.ref) return false;
       const pb = folium.playback;
       if (!pb || typeof pb.enqueue !== 'function') return false;
-      // ⚠️ 必须把**完整的歌曲 DTO** 一起交过去，不能只给 ref。
-      // 只给 `{ ref }` 时宿主会回头调 provider 的 `getSong()` 补详情，而那条适配路径
-      // 拿不到封面 —— 表现就是「歌单里的歌有封面，续播进来的没封面」
-      // （歌单走 Navidrome 通道，封面由 Subsonic 的 coverArt 给，所以只有续播受影响）。
-      return !!pb.enqueue(Object.assign({ ref: 'online:' + PROVIDER_ID + ':' + song.id }, song));
-    } catch (e) { return false; }
+      return !!pb.enqueue(hit.song);
+    } catch (e) {
+      return false;
+    }
   }
 
   /** 开启：每 10 秒盯一次队列，快到末尾就追加推荐。开关状态存在模组自己的 data 目录，重启自动恢复 */
   function enableEndless() {
-    const pb = hostPlaybackStore();
-    if (!pb) throw new Error('拿不到播放 store：需要在清单里声明 folia 版本范围（本模组已声明 folia 版本范围）');
+    const pb = folium.playback;
+    if (!pb || typeof pb.getQueue !== 'function' || typeof pb.enqueue !== 'function') {
+      throw new Error('宿主没有公开的 folium.playback（getQueue / enqueue）—— 需要 Folia 0.8.0 及以上');
+    }
     const tick = async () => {
-      const st = pb.getState();
-      const q = st.playQueue || [];
-      if (!q.length) return;
-      const cur = st.currentSong;
+      const q = pb.getQueue({ limit: QUEUE_MAX });
+      const items = (q && q.items) || [];
+      const currentIndex = (q && typeof q.currentIndex === 'number') ? q.currentIndex : -1;
+      const total = (q && typeof q.length === 'number') ? q.length : items.length;
+      let cur = null;
+      for (const it of items) if (it && it.index === currentIndex) cur = it.song;
+      if (!cur) { try { cur = pb.getState().song; } catch (e) { } }
+      if (!items.length && !cur) return;
       // ⚠️ 这里有两个不同的 id，千万别混（混过，代价是续播反查永远落空）：
-      //   curId  —— 宿主**内部**的曲目 id（实测是负数），只能用来在 playQueue 里定位
+      //   curId  —— 宿主**内部**的曲目 id（实测是负数），只能用来在队列里定位
       //   seedId —— **我们自己的** Subsonic 曲目 id（纯数字），交给服务端反查歌单用
-      const curId = cur ? String(cur.id == null ? '' : cur.id) : '';
       const seedId = ourIdOf(cur);
-      const ci = curId ? q.findIndex(x => String(x.id) === curId) : -1;
-      const remain = ci >= 0 ? q.length - ci - 1 : q.length;
+      const remain = currentIndex >= 0 ? (total - currentIndex - 1) : total;
       if (remain > FM_REMAIN) return;
-      const have = new Set(q.map(x => String(x.id)));
+      const have = new Set(items.map((it) => String((it && it.song && it.song.id) || '')));
       // 把当前曲目交给服务端当上下文：它反查出这首歌属于哪个歌单，
       // 优先续那个歌单里的歌（不够才落回通用推荐流）。
       const got = await feedSongs(FM_BATCH, seedId);
-      const songs = got.songs.filter(x => !have.has(String(x.id)));
+      const songs = got.songs.filter((x) => !have.has(String(x.id)));
       if (!songs.length) return;
-      // 先试公开 API；一首都没进去才退回内部 store（避免两条路同时追加造成重复）
+      // 走公开 API：先让宿主按 id 铸 ref，再 enqueue。
       let added = 0;
-      for (const s of songs) if (enqueueViaPublicApi(s)) added += 1;
-      const viaApi = added > 0;
-      if (added === 0) {
-        let nq = q.concat(songs);
-        if (nq.length > QUEUE_MAX) nq = nq.slice(nq.length - QUEUE_MAX);   // 超上限：去掉前面序号靠前的
-        st.setPlayQueue(nq);
-        added = songs.length;
-      }
-      // 日志里写清走了哪条 —— 公开 enqueue 宿主只取 ref（DTO 其余字段会被丢掉），
-      // 走不通时退回内部 store 直接写队列（曲目对象自带 album.coverUrl）。
+      for (const s of songs) if (await enqueueViaPublicApi(s)) added += 1;
       say('无限续播：已续上 ' + added + ' 首'
-        + (viaApi ? '（走公开 enqueue）' : '（退回内部 store）')
         + (got.source ? '，跟着「' + got.source + '」'
-                      : '（通用推荐流；当前曲目 id=' + (curId || '拿不到') + '）'));
+                      : '（通用推荐流；当前曲目 id=' + (seedId || '拿不到') + '）'));
       // 续上的第一批里第一首马上就要播：提前取流，别让「首字节要等整首下完」变成播放错误
       const firstId = ourIdOf(songs[0]);
       if (firstId) apiFetch('/api/prefetch?id=' + encodeURIComponent(firstId), { timeoutMs: 8000 }).catch(() => { });
@@ -632,28 +671,32 @@ export default function activate(folium) {
     keywords: ['汽水', '续播', '状态', '诊断', 'soda', 'status'],
     run: async () => {
       try {
-        const internals = folium.internals;
-        const pb = internals && internals.stores && internals.stores.playback;
-        if (!pb || typeof pb.getState !== 'function') return { message: '拿不到播放 store。' };
-        const st = pb.getState();
-        const q = st.playQueue || [];
-        const cur = st.currentSong;
-        const curId = cur ? String(cur.id ?? (cur.sourceRef && cur.sourceRef.mediaId) ?? '') : '';
-        const ci = curId ? q.findIndex(x => String(x.id) === curId) : -1;
-        const remain = ci >= 0 ? q.length - ci - 1 : q.length;
+        const pb = folium.playback;
+        if (!pb || typeof pb.getQueue !== 'function') {
+          return { message: '拿不到播放队列（需要 Folia 0.8.0 及以上）。' };
+        }
+        const q = pb.getQueue({ limit: QUEUE_MAX });
+        const items = (q && q.items) || [];
+        const currentIndex = (q && typeof q.currentIndex === 'number') ? q.currentIndex : -1;
+        const total = (q && typeof q.length === 'number') ? q.length : items.length;
+        let cur = null;
+        for (const it of items) if (it && it.index === currentIndex) cur = it.song;
+        if (!cur) { try { cur = pb.getState().song; } catch (e) { } }
+        const curId = cur ? String(cur.id == null ? '' : cur.id) : '';
+        const seedId = ourIdOf(cur);
+        const remain = currentIndex >= 0 ? (total - currentIndex - 1) : total;
         const lines = [
           '监听：' + (fmTimer ? '运行中' : '未开启'),
-          '队列长度：' + q.length,
-          '当前歌曲：' + (cur ? (cur.name || curId) : '(无)'),
-          '当前曲目 id：' + (curId || '(拿不到 —— 续播就没法反查歌单)'),
+          '队列长度：' + total,
+          '当前歌曲：' + (cur ? (cur.title || cur.name || curId) : '(无)'),
+          '当前曲目 id：' + (seedId || curId || '(拿不到 —— 续播就没法反查歌单)'),
           '曲目来源：' + (cur ? String(cur.source || '(无 source 字段)') : '(无)'),
-          '当前序号：' + (ci >= 0 ? ci + ' / ' + (q.length - 1) : '未在队列中匹配到（id=' + (curId || '空') + '）'),
+          '当前序号：' + (currentIndex >= 0 ? currentIndex + ' / ' + (total - 1) : '未在队列中匹配到'),
           '剩余：' + remain + ' 首（剩 ' + FM_REMAIN + ' 首触发追加）',
         ];
-        if (ci === -1 && curId) lines.push('⚠️ 当前歌曲在队列里找不到 —— 这会让续播不触发，把这条发给我');
         // 续播上下文：当前这首歌反查出来属于哪些歌单（续播跟着第一个走）
         try {
-          const cr = await apiFetch('/api/context?song=' + encodeURIComponent(curId || ''), { timeoutMs: 8000 });
+          const cr = await apiFetch('/api/context?song=' + encodeURIComponent(seedId || curId || ''), { timeoutMs: 8000 });
           const cj = cr.ok ? cr.json() : null;
           if (cj && cj.ready) {
             lines.push('续播上下文：' + (cj.playlists.length
@@ -1100,9 +1143,9 @@ export default function activate(folium) {
   });
 
   // 救援入口：把「当前音源」交还给内置音源。
-  // 为什么必须有：切到「汽水音乐」后，书库的「歌单」页签会被禁用（模组音源的 userLibrary/playlists 是 false），
-  // 而宿主的音源切换器恰好只挂在那个页签里 —— 于是就没有任何 UI 能切回别的音源了。
-  // 命令面板不依赖那个页签，所以从这里能自救。
+  // 为什么保留：Folium 2 音源同样会出现在首页的音源切换器里；如果用户把「汽水音乐」
+  // 选成当前音源，书库的「歌单」页签会按音源渲染它没实现的板块而变灰，
+  // 而切换器恰好挂在那页签里 —— 命令面板不依赖那个页签，所以从这里能自救。
   folium.registries.commands.register({
     id: 'release-provider',
     label: { 'zh-CN': '交还在线音源（切回网易云）', en: 'Release active online source' },
@@ -1184,9 +1227,6 @@ export default function activate(folium) {
         const c = (h && h.catalog) || {};
         say('音源服务在线 ' + base() + ' · ' + (c.tracks || 0) + ' 曲 / ' +
           (c.playlists || 0) + ' 歌单 · 登录态 ' + (h.loggedIn ? '已就绪' : '未获取'));
-        // 宿主可能刚把「当前音源」对齐成了汽水（上次那首歌来自本 provider）——立刻交还，
-        // 否则书库「歌单」页签会灰掉。
-        autoReleaseProvider();
         if (ensureNavidromePreset()) {
           try { folium.ui.toast('汽水音乐：已把书库的 Navidrome 指到本机音源。若 NAVI 页签还没出现，重启一次 Folia。', { type: 'info', durationMs: 9000 }); } catch (e) { }
         }
@@ -1234,7 +1274,7 @@ export default function activate(folium) {
 
     // 把「当前音源」交还给内置音源。
     // 为什么必须做：宿主的 OnlineProviderSwitcher 是 `if (!activeProvider) return null` ——
-    // 禁用模组后我们这个 provider 就不存在了，如果 activeProviderId 还指向我们，
+    // 禁用模组后我们这个音源就不存在了，如果 activeProviderId 还指向我们，
     // 宿主会连**整个切换器都不渲染**，用户再也没法切回网易云之类的音源。
     // （activeProviderId 是内存状态，所以这里只保证 localStorage 是对的，重启 Folia 后生效。）
     try {
