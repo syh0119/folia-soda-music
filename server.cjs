@@ -81,7 +81,10 @@ const FEED_PAGES = parseInt(process.env.FEED_PAGES || '12', 10);   // 每页 6 �
 
 const ASSET = __dirname;              // 代码与资源（lib/、ui.html）—— 只读，永不改变
 const LIB = path.join(ASSET, 'lib');
-const APPDATA = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+// macOS 版汽水客户端使用应用沙盒容器；Windows 保持原来的 %APPDATA% 路径。
+const APPDATA = process.env.APPDATA || (process.platform === 'darwin'
+  ? path.join(os.homedir(), 'Library', 'Containers', 'com.soda.music', 'Data', 'Library', 'Application Support')
+  : path.join(os.homedir(), 'AppData', 'Roaming'));
 
 /**
  * 数据目录。独立运行 = 脚本目录；**内嵌进 Folia 模组时绝不能落在模组目录里** ——
@@ -253,14 +256,22 @@ function hostStop() {
   try { h && h.kill(); } catch (e) { }
 }
 
+/** 原生签名模块目录。macOS 无 metasecml.dll，bdms.node 直接包含所需实现。 */
 const hasNative = (d) => {
-  try { return fs.existsSync(path.join(d, 'bdms.node')) && fs.existsSync(path.join(d, 'metasecml.dll')); }
-  catch (e) { return false; }
+  try {
+    return fs.existsSync(path.join(d, 'bdms.node')) &&
+      (process.platform === 'darwin' || fs.existsSync(path.join(d, 'metasecml.dll')));
+  } catch (e) { return false; }
 };
 
-/** 汽水客户端的安装目录：先问它自己的启动日志（最准），再回退注册表 */
+/** 汽水客户端的安装目录：先问它自己的启动日志（最准），再回退注册表 / macOS 应用目录 */
 function clientInstallDirs() {
   const out = [];
+  if (process.platform === 'darwin') {
+    out.push('/Applications/汽水音乐.app/Contents/Resources');
+    out.push(path.join(os.homedir(), 'Applications', '汽水音乐.app', 'Contents', 'Resources'));
+    return out;
+  }
   try {
     const j = JSON.parse(fs.readFileSync(path.join(APPDATA, 'SodaMusic', 'launch_info', 'launch_log.json'), 'utf8'));
     for (const r of (j.launch_records || [])) {
@@ -301,6 +312,9 @@ function clientInstallDirs() {
 /** 在安装目录里找 resources/app.asar.unpacked（安装根下面常还有一层版本号目录） */
 function findNativeIn(base) {
   const tries = [base, path.join(base, 'resources', 'app.asar.unpacked')];
+  if (process.platform === 'darwin') {
+    tries.push(path.join(base, process.arch === 'arm64' ? 'app-arm64.asar.unpacked' : 'app-x64.asar.unpacked'));
+  }
   try { for (const d of fs.readdirSync(base)) tries.push(path.join(base, d, 'resources', 'app.asar.unpacked')); }
   catch (e) { }
   for (const d of tries) if (d && hasNative(d)) return d;
@@ -472,9 +486,9 @@ function trySessionFromJson() {
   return false;
 }
 
-/** 从本机汽水客户端 Cookies 库提取登录态（DPAPI + AES-GCM） */
+/** 从本机汽水客户端 Cookies 库提取登录态（Windows DPAPI + AES-GCM；macOS 明文） */
 async function refreshSessionFromClient() {
-  const ckPath = path.join(APPDATA, 'SodaMusic', 'Network', 'Cookies');
+  const ckPath = path.join(APPDATA, 'SodaMusic', process.platform === 'darwin' ? '' : 'Network', 'Cookies');
   const lsPath = path.join(APPDATA, 'SodaMusic', 'Local State');
   if (!fs.existsSync(ckPath)) {
     if (trySessionFromJson()) return {};
@@ -488,46 +502,54 @@ async function refreshSessionFromClient() {
    * 会把明文 cookie 留在磁盘上。现在整段包进 try/finally。
    */
   try {
-    fs.copyFileSync(lsPath, path.join(tmp, 'LocalState.json'));
     try { fs.copyFileSync(ckPath, path.join(tmp, 'Cookies')); }
     catch (e) { throw new Error('Cookies 库被占用 —— 请先完全退出汽水音乐客户端再试'); }
-
-    const ls = JSON.parse(fs.readFileSync(path.join(tmp, 'LocalState.json'), 'utf8'));
-    const ek = Buffer.from(ls.os_crypt.encrypted_key || '', 'base64').subarray(5);
-    if (!ek.length) throw new Error('Local State 无 encrypted_key');
-
-    let masterB64;
-    try {
-      masterB64 = await ps("Add-Type -AssemblyName System.Security; $b=[Convert]::FromBase64String('" + ek.toString('base64') +
-        "'); [Convert]::ToBase64String([System.Security.Cryptography.ProtectedData]::Unprotect($b,$null,'CurrentUser'))", 20000);
-    } catch (e) {
-      log('DPAPI 解密（PowerShell）不可用：' + e.message + '，尝试 _pc_cookie.json 兜底 …');
-      if (trySessionFromJson()) return {};
-      throw new Error('DPAPI 解密失败且无兜底：' + e.message);
-    }
-    const master = Buffer.from(masterB64, 'base64');
-
-    const { DatabaseSync } = require('node:sqlite');
-    const db = new DatabaseSync(path.join(tmp, 'Cookies'));
-    const rows = db.prepare('SELECT host_key, name, value, encrypted_value FROM cookies').all();
-    db.close();
-
-    function dec(enc) {
-      if (!enc || !enc.length) return '';
-      const buf = Buffer.from(enc);
-      const tag = buf.toString('latin1', 0, 3);
-      if (tag === 'v10' || tag === 'v20') {
-        const nonce = buf.subarray(3, 15), ct = buf.subarray(15);
-        const d = crypto.createDecipheriv('aes-256-gcm', master, nonce);
-        d.setAuthTag(ct.subarray(ct.length - 16));
-        let out = Buffer.concat([d.update(ct.subarray(0, ct.length - 16)), d.final()]);
-        if (tag === 'v20' && out.length > 32) out = out.subarray(32);
-        return out.toString('utf8');
-      }
-      return buf.toString('utf8');
-    }
     const ck = {};
-    for (const r of rows) if (r.host_key === '.qishui.com') ck[r.name] = r.value || dec(r.encrypted_value);
+    if (process.platform === 'darwin') {
+      // 当前 Mac 版客户端未启用 Chromium Cookie 加密，值直接存于 value 列。
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(path.join(tmp, 'Cookies'));
+      const rows = db.prepare('SELECT host_key, name, value FROM cookies').all();
+      db.close();
+      for (const r of rows) if (r.host_key === '.qishui.com' && r.value) ck[r.name] = r.value;
+    } else {
+      fs.copyFileSync(lsPath, path.join(tmp, 'LocalState.json'));
+      const ls = JSON.parse(fs.readFileSync(path.join(tmp, 'LocalState.json'), 'utf8'));
+      const ek = Buffer.from(ls.os_crypt.encrypted_key || '', 'base64').subarray(5);
+      if (!ek.length) throw new Error('Local State 无 encrypted_key');
+
+      let masterB64;
+      try {
+        masterB64 = await ps("Add-Type -AssemblyName System.Security; $b=[Convert]::FromBase64String('" + ek.toString('base64') +
+          "'); [Convert]::ToBase64String([System.Security.Cryptography.ProtectedData]::Unprotect($b,$null,'CurrentUser'))", 20000);
+      } catch (e) {
+        log('DPAPI 解密（PowerShell）不可用：' + e.message + '，尝试 _pc_cookie.json 兜底 …');
+        if (trySessionFromJson()) return {};
+        throw new Error('DPAPI 解密失败且无兜底：' + e.message);
+      }
+      const master = Buffer.from(masterB64, 'base64');
+
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(path.join(tmp, 'Cookies'));
+      const rows = db.prepare('SELECT host_key, name, value, encrypted_value FROM cookies').all();
+      db.close();
+
+      function dec(enc) {
+        if (!enc || !enc.length) return '';
+        const buf = Buffer.from(enc);
+        const tag = buf.toString('latin1', 0, 3);
+        if (tag === 'v10' || tag === 'v20') {
+          const nonce = buf.subarray(3, 15), ct = buf.subarray(15);
+          const d = crypto.createDecipheriv('aes-256-gcm', master, nonce);
+          d.setAuthTag(ct.subarray(ct.length - 16));
+          let out = Buffer.concat([d.update(ct.subarray(0, ct.length - 16)), d.final()]);
+          if (tag === 'v20' && out.length > 32) out = out.subarray(32);
+          return out.toString('utf8');
+        }
+        return buf.toString('utf8');
+      }
+      for (const r of rows) if (r.host_key === '.qishui.com') ck[r.name] = r.value || dec(r.encrypted_value);
+    }
     if (!ck.sessionid) throw new Error('未找到 sessionid（客户端里还没登录？）');
     const cookie = Object.entries(ck).map(([k, v]) => k + '=' + v).join('; ');
     saveSessionCookie(cookie);
@@ -650,7 +672,10 @@ function baseQuery() {
     aid: APP_ID, app_name: 'luna_pc', region: 'cn', geo_region: 'cn', os_region: 'cn', sim_region: '',
     device_id: DEV.did, cdid: '', iid: DEV.iid, version_name: APP_VERSION, version_code: '30080000',
     channel: CHANNEL, build_mode: 'master', network_carrier: '', ac: 'wifi',
-    tz_name: 'Asia/Shanghai', resolution: '', device_platform: 'windows', device_type: 'Windows',
+    tz_name: 'Asia/Shanghai', resolution: '',
+    // macOS 客户端必须按 Mac 平台请求，否则 track_v2 会返回 200 空响应。
+    device_platform: process.platform === 'darwin' ? 'mac' : 'windows',
+    device_type: process.platform === 'darwin' ? 'Mac' : 'Windows',
     os_version: 'Windows 11 Pro for Workstations', fp: DEV.did,
   };
 }
