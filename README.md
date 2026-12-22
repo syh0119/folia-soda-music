@@ -31,6 +31,12 @@
 
 ## 更新记录
 
+- **2.4.0** 新增 **macOS 桌面端支持**并加固嵌入模式隔离（感谢 [@leo6653](https://github.com/leo6653) 贡献的 [PR #2](https://github.com/syh0119/folia-soda-music/pull/2) 与 macOS arm64 实机验证，以及 [@songguowei](https://github.com/songguowei) 在 [#1](https://github.com/syh0119/folia-soda-music/issues/1) 的反馈）：
+  - **macOS 登录态提取**：读取应用沙盒容器 `~/Library/Containers/com.soda.music/Data/Library/Application Support/SodaMusic/Cookies`（并兼容非沙盒 `~/Library/Application Support/SodaMusic` 与 `Network/Cookies`），连带拷贝 SQLite `-wal`/`-shm` 日志防止漏读新登录态；如遇 Keychain `v10`/`v11`/`v20` 加密 Cookie 会给出明确提示。
+  - **macOS 原生模块探测**：支持 `/Applications` 与 `~/Applications` 下的 `汽水音乐.app` / `SodaMusic.app` / `Soda Music.app`，自动识别 `app-arm64.asar.unpacked`、`app-x64.asar.unpacked` 与 `app.asar.unpacked`；macOS 无需 `metasecml.dll`，并在宿主与客户端跨架构（x64 / arm64）混装时给出明确报错提示。
+  - **请求平台标识自洽**：macOS 下请求统一传 `device_platform=mac`、`device_type=Mac` 及对应系统 `os_version`，解决 `/luna/pc/track_v2` 返回 HTTP 200 空响应无法播放的问题，并同步对齐设备注册参数。
+  - **嵌入模式环境变量隔离加固**：严格落实嵌入模式禁读环境变量规范，移除顶层 `process.env.APPDATA` 覆盖风险，嵌入启动时重置运行配置；旧版 `luna_export` 目录清理限定仅在 Windows 运行，并补全双端安装与提示文案。
+
 - **2.3.9** 迁到 **Folium 2 音源架构**：清单从 `"folium": 1` 改成 `"folium": 2` 并声明 `sources`
   （音源 id `soda`），client 用 `folium.sources.register` 注册正式音源，能力为
   `search@1` / `songs@1` / `playback.audio@1` / `lyrics@1`。
