@@ -424,9 +424,9 @@ export default function activate(folium) {
     id: 'sync-login',
     label: { 'zh-CN': '同步汽水客户端登录态', en: 'Sync Soda client login' },
     description: {
-      'zh-CN': '从本机汽水音乐 PC 客户端提取登录态（DPAPI + AES-GCM 解 Chromium Cookies 库）。' +
-        '同步前请先完全退出汽水客户端，否则 Cookies 库被占用会失败。',
-      en: 'Extract the login state from the local Soda Music PC client.',
+      'zh-CN': '从本机汽水音乐桌面客户端提取登录态（Windows 走 DPAPI + AES-GCM；macOS 读取容器 Cookies）。' +
+        '同步前请先完全退出汽水客户端，确保 Cookies 已落盘且不被占用。',
+      en: 'Extract the login state from the local Soda Music desktop client.',
     },
     keywords: ['汽水', '登录', 'soda', 'login', 'session', '同步'],
     run: async () => {

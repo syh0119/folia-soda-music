@@ -45,10 +45,11 @@ let LAN_MODE = false;
 let PORT = parseInt(process.env.PORT || '4533', 10);
 let HOST = process.env.HOST || '127.0.0.1';
 /** 系统目录下的可执行文件全路径 —— 不按名字走 PATH（同名程序可以劫持） */
-const SYS32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
-const EXE_REG = process.platform === 'win32' ? path.join(SYS32, 'reg.exe') : 'reg';
+const WIN_SYS32 = process.platform === 'win32'
+  ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32') : '';
+const EXE_REG = process.platform === 'win32' ? path.join(WIN_SYS32, 'reg.exe') : 'reg';
 const EXE_PS = process.platform === 'win32'
-  ? path.join(SYS32, 'WindowsPowerShell', 'v1.0', 'powershell.exe') : 'powershell';
+  ? path.join(WIN_SYS32, 'WindowsPowerShell', 'v1.0', 'powershell.exe') : 'powershell';
 /**
  * 本机服务的两把钥匙（维护者审查意见：不许再用固定账号 soda/soda）：
  *   · SECRET —— 数据面（`/rest/*`）的密码。**持久化**在 paths.data/auth.json。
@@ -57,7 +58,7 @@ const EXE_PS = process.platform === 'win32'
  *               不落盘、不写进任何对外 URL。
  * 用户名保持固定的 'soda'：用户名不是秘密，密码才是。
  */
-const USER = process.env.SUB_USER || 'soda';
+let USER = process.env.SUB_USER || 'soda';
 let SECRET = process.env.SUB_PASS || '';   // 嵌入模式下 start() 会先清空，再读/生成 auth.json
 let TOKEN = '';
 const APP_ID = '386088';
@@ -66,7 +67,7 @@ const CHANNEL = 'official';
 const UA = 'LunaPC/3.8.0(467160162)';
 const API = 'https://api.qishui.com';
 const ORDER = ['lossless', 'hi_res', 'spatial', 'highest', 'higher', 'medium'];
-const QUALITY = process.env.QUALITY || 'best';   // best | lossless | highest ...
+let QUALITY = process.env.QUALITY || 'best';   // best | lossless | highest ...
 const CATALOG_TTL = 10 * 60 * 1000;              // 目录缓存 10 分钟
 /**
  * 专辑墙 / 歌手页的最小曲目数。默认 2 —— 只让「真正的专辑 / 有多首歌的歌手」进去。
@@ -75,16 +76,45 @@ const CATALOG_TTL = 10 * 60 * 1000;              // 目录缓存 10 分钟
  * 帧间隔会整齐地贴在 30ms 上下（看起来像被限帧，其实是主线程饱和）。
  * 被挡掉的单曲仍可在「歌单 / 搜索」里找到。想看全部就设 MIN_ALBUM_TRACKS=1 MIN_ARTIST_TRACKS=1。
  */
-const MIN_ALBUM_TRACKS = parseInt(process.env.MIN_ALBUM_TRACKS || '1', 10);   // 1 = 不过滤（默认）
-const MIN_ARTIST_TRACKS = parseInt(process.env.MIN_ARTIST_TRACKS || '1', 10);  // 1 = 不过滤（默认）
-const FEED_PAGES = parseInt(process.env.FEED_PAGES || '12', 10);   // 每页 6 首 → 默认 72 首
+let MIN_ALBUM_TRACKS = parseInt(process.env.MIN_ALBUM_TRACKS || '1', 10);   // 1 = 不过滤（默认）
+let MIN_ARTIST_TRACKS = parseInt(process.env.MIN_ARTIST_TRACKS || '1', 10);  // 1 = 不过滤（默认）
+let FEED_PAGES = parseInt(process.env.FEED_PAGES || '12', 10);   // 每页 6 首 → 默认 72 首
 
 const ASSET = __dirname;              // 代码与资源（lib/、ui.html）—— 只读，永不改变
 const LIB = path.join(ASSET, 'lib');
-// macOS 版汽水客户端使用应用沙盒容器；Windows 保持原来的 %APPDATA% 路径。
-const APPDATA = process.env.APPDATA || (process.platform === 'darwin'
-  ? path.join(os.homedir(), 'Library', 'Containers', 'com.soda.music', 'Data', 'Library', 'Application Support')
-  : path.join(os.homedir(), 'AppData', 'Roaming'));
+
+/**
+ * 获取 Windows 系统的 Roaming AppData 路径：
+ * 嵌入模式下严格禁读 `process.env.APPDATA`，优先走 Electron `app.getPath('appData')`（Win32 Shell API），
+ * 取不到再回退 `~/AppData/Roaming`；仅独立运行时允许读 `process.env.APPDATA`。
+ */
+function winAppDataRoot() {
+  if (!EMBEDDED && process.env.APPDATA) return process.env.APPDATA;
+  try {
+    const { app } = require('electron');
+    if (app && typeof app.getPath === 'function') {
+      const p = app.getPath('appData');
+      if (p) return p;
+    }
+  } catch (e) { }
+  return path.join(os.homedir(), 'AppData', 'Roaming');
+}
+
+/**
+ * 本机汽水音乐桌面客户端的数据根目录列表（Windows / macOS）。
+ * 严禁使用环境变量 `APPDATA` 覆盖 macOS 沙盒容器目录。
+ */
+function clientDataRoots(plat = process.platform) {
+  const home = os.homedir();
+  if (plat === 'darwin') {
+    return [
+      path.join(home, 'Library', 'Containers', 'com.soda.music', 'Data', 'Library', 'Application Support'),
+      path.join(home, 'Library', 'Application Support'),
+    ];
+  }
+  const roots = [winAppDataRoot(), path.join(home, 'AppData', 'Roaming')];
+  return [...new Set(roots.filter(Boolean))];
+}
 
 /**
  * 数据目录。独立运行 = 脚本目录；**内嵌进 Folia 模组时绝不能落在模组目录里** ——
@@ -147,7 +177,7 @@ function lyricDir() {
 // 宿主不限制 paths.cache 的大小，而无损音频涨得很快，上限只能模组自己兜。
 // 超过上限就按 mtime 从旧到新删（近似 LRU），直到降到上限的 80%。
 // 带 60 秒节流，不会每写一个文件就遍历一次目录。
-const MAX_CACHE_BYTES = Math.max(64, parseInt(process.env.SODA_MAX_CACHE_MB || '2048', 10)) * 1024 * 1024;
+let MAX_CACHE_BYTES = Math.max(64, parseInt(process.env.SODA_MAX_CACHE_MB || '2048', 10)) * 1024 * 1024;
 let lastSweep = 0;
 
 function sweepCache(force) {
@@ -268,17 +298,22 @@ const hasNative = (d) => {
 function clientInstallDirs() {
   const out = [];
   if (process.platform === 'darwin') {
-    out.push('/Applications/汽水音乐.app/Contents/Resources');
-    out.push(path.join(os.homedir(), 'Applications', '汽水音乐.app', 'Contents', 'Resources'));
+    const home = os.homedir();
+    for (const appName of ['汽水音乐.app', 'SodaMusic.app', 'Soda Music.app']) {
+      out.push(path.join('/Applications', appName, 'Contents', 'Resources'));
+      out.push(path.join(home, 'Applications', appName, 'Contents', 'Resources'));
+    }
     return out;
   }
-  try {
-    const j = JSON.parse(fs.readFileSync(path.join(APPDATA, 'SodaMusic', 'launch_info', 'launch_log.json'), 'utf8'));
-    for (const r of (j.launch_records || [])) {
-      const m = /"?([A-Za-z]:\\[^"]*?)\\SodaMusic\.exe/i.exec(String(r.cmd_line || ''));
-      if (m && !out.includes(m[1])) out.push(m[1]);
-    }
-  } catch (e) { }
+  for (const root of clientDataRoots()) {
+    try {
+      const j = JSON.parse(fs.readFileSync(path.join(root, 'SodaMusic', 'launch_info', 'launch_log.json'), 'utf8'));
+      for (const r of (j.launch_records || [])) {
+        const m = /"?([A-Za-z]:\\[^"]*?)\\SodaMusic\.exe/i.exec(String(r.cmd_line || ''));
+        if (m && !out.includes(m[1])) out.push(m[1]);
+      }
+    } catch (e) { }
+  }
   if (!out.length && process.platform === 'win32') {
     const roots = [
       'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
@@ -309,15 +344,29 @@ function clientInstallDirs() {
   return out;
 }
 
-/** 在安装目录里找 resources/app.asar.unpacked（安装根下面常还有一层版本号目录） */
+/** 在安装目录里找原生模块目录（Windows 下常在 resources/app.asar.unpacked；macOS 在 app-<arch>.asar.unpacked 或 app.asar.unpacked） */
 function findNativeIn(base) {
-  const tries = [base, path.join(base, 'resources', 'app.asar.unpacked')];
+  const tries = [base];
   if (process.platform === 'darwin') {
     tries.push(path.join(base, process.arch === 'arm64' ? 'app-arm64.asar.unpacked' : 'app-x64.asar.unpacked'));
+    tries.push(path.join(base, 'app.asar.unpacked'));
+  } else {
+    tries.push(path.join(base, 'resources', 'app.asar.unpacked'));
+    try { for (const d of fs.readdirSync(base)) tries.push(path.join(base, d, 'resources', 'app.asar.unpacked')); }
+    catch (e) { }
   }
-  try { for (const d of fs.readdirSync(base)) tries.push(path.join(base, d, 'resources', 'app.asar.unpacked')); }
-  catch (e) { }
   for (const d of tries) if (d && hasNative(d)) return d;
+  return null;
+}
+
+/** macOS 下检测是否存在仅因架构不匹配而未命中的原生模块目录，方便报错提示 */
+function findArchMismatchNative() {
+  if (process.platform !== 'darwin') return null;
+  const other = process.arch === 'arm64' ? 'app-x64.asar.unpacked' : 'app-arm64.asar.unpacked';
+  for (const base of clientInstallDirs()) {
+    const cand = path.join(base, other);
+    if (hasNative(cand)) return { dir: cand, expected: process.arch, actual: process.arch === 'arm64' ? 'x64' : 'arm64' };
+  }
   return null;
 }
 
@@ -326,7 +375,6 @@ function resolveNativeDir() {
   if (!EMBEDDED && process.env.SODA_NATIVE_DIR) cands.push(process.env.SODA_NATIVE_DIR);
   cands.push(path.join(ASSET, 'native'));          // 模组自带（可选）
   cands.push(path.join(ASSET, 'lib', 'native'));   // 独立运行的布局
-  cands.push(path.join(ASSET, 'native'));
   for (const c of cands) if (c && hasNative(c)) return c;
   for (const base of clientInstallDirs()) {
     const d = findNativeIn(base);
@@ -338,7 +386,13 @@ function resolveNativeDir() {
 async function initNative() {
   if (host && host.connected) return true;
   const dir = resolveNativeDir();
-  if (!dir) throw new Error('找不到原生模块：请先安装并运行一次汽水音乐 PC 客户端，或用 SODA_NATIVE_DIR 指定 app.asar.unpacked 目录');
+  if (!dir) {
+    const mm = findArchMismatchNative();
+    if (mm) {
+      throw new Error('原生模块架构不匹配（当前进程 ' + mm.expected + '，但客户端仅找到 ' + mm.actual + ' 模块：' + mm.dir + '）');
+    }
+    throw new Error('找不到原生模块：请先安装并运行一次汽水音乐客户端' + (EMBEDDED ? '' : '，或用 SODA_NATIVE_DIR 指定 app.asar.unpacked 目录'));
+  }
   log('原生模块目录: ' + dir + '（在独立子进程里加载，主进程不 dlopen 外部原生代码）');
   await hostStart(dir);
   NATIVE = dir;
@@ -410,6 +464,23 @@ function postRaw(host, p, headers, body) {
   });
 }
 
+function platformProfile() {
+  if (process.platform === 'darwin') {
+    return {
+      regOs: 'macOS',
+      devicePlatform: 'mac',
+      deviceType: 'Mac',
+      osVersion: 'macOS ' + os.release(),
+    };
+  }
+  return {
+    regOs: 'Windows',
+    devicePlatform: 'windows',
+    deviceType: 'Windows',
+    osVersion: 'Windows 11 Pro for Workstations',
+  };
+}
+
 /** 复刻客户端 device 注册：gzip(payload) → applogDecorated → POST */
 async function registerDevice() {
   const cdid = crypto.randomUUID();
@@ -417,9 +488,10 @@ async function registerDevice() {
   let serial = '';
   try { serial = String(await hostCall('serial')); } catch (e) { }
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
+  const plat = platformProfile();
   const payload = {
     header: {
-      device_id: '', install_id: '', os: 'Windows', device_platform: 'PC',
+      device_id: '', install_id: '', os: plat.regOs, device_platform: 'PC',
       sdk_version: '1.0', sdk_version_code: 1,
       aid: APP_ID, mc: '00:00:00:00:00:00', channel: CHANNEL,
       package: 'com.soda.music', language: 'zh-CN',
@@ -433,7 +505,7 @@ async function registerDevice() {
   const decorated = Buffer.from(
     (await hostCall('decorate', { b64: zlib.gzipSync(Buffer.from(JSON.stringify(payload))).toString('base64') })).b64,
     'base64');
-  const qs = Object.entries({ aid: APP_ID, channel: CHANNEL, os: os.type(), os_version: os.version(), device_platform: 'PC', app_version: APP_VERSION })
+  const qs = Object.entries({ aid: APP_ID, channel: CHANNEL, os: plat.regOs, os_version: os.version(), device_platform: 'PC', app_version: APP_VERSION })
     .map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');
   const r = await postRaw('api.qishui.com', '/service/2/desktop/device_register/?' + qs,
     { 'content-type': 'application/octet-stream', 'user-agent': UA }, decorated);
@@ -486,15 +558,30 @@ function trySessionFromJson() {
   return false;
 }
 
-/** 从本机汽水客户端 Cookies 库提取登录态（Windows DPAPI + AES-GCM；macOS 明文） */
-async function refreshSessionFromClient() {
-  const ckPath = path.join(APPDATA, 'SodaMusic', process.platform === 'darwin' ? '' : 'Network', 'Cookies');
-  const lsPath = path.join(APPDATA, 'SodaMusic', 'Local State');
-  if (!fs.existsSync(ckPath)) {
-    if (trySessionFromJson()) return {};
-    throw new Error('没找到汽水客户端数据目录（需先安装并登录汽水音乐 PC 客户端）');
+function findClientCookieTarget(plat = process.platform) {
+  const subPaths = plat === 'darwin'
+    ? [['SodaMusic', 'Cookies'], ['SodaMusic', 'Network', 'Cookies']]
+    : [['SodaMusic', 'Network', 'Cookies'], ['SodaMusic', 'Cookies']];
+  for (const root of clientDataRoots(plat)) {
+    for (const segs of subPaths) {
+      const ckPath = path.join(root, ...segs);
+      if (fs.existsSync(ckPath)) {
+        return { ckPath, lsPath: path.join(root, 'SodaMusic', 'Local State') };
+      }
+    }
   }
-  const tmp = path.join(os.tmpdir(), 'soda_ck_' + Date.now());
+  return null;
+}
+
+/** 从本机汽水客户端 Cookies 库提取登录态（Windows DPAPI + AES-GCM；macOS 明文 / 加密检测） */
+async function refreshSessionFromClient() {
+  const target = findClientCookieTarget();
+  if (!target) {
+    if (trySessionFromJson()) return {};
+    throw new Error('没找到汽水客户端数据目录（需先安装并登录汽水音乐桌面客户端）');
+  }
+  const { ckPath, lsPath } = target;
+  const tmp = path.join(os.tmpdir(), 'soda_ck_' + Date.now() + '_' + process.pid);
   fs.mkdirSync(tmp, { recursive: true });
   /**
    * 维护者审查意见：%TEMP% 下这个是 Cookies 的**明文副本**，任何退出路径都必须删。
@@ -502,16 +589,43 @@ async function refreshSessionFromClient() {
    * 会把明文 cookie 留在磁盘上。现在整段包进 try/finally。
    */
   try {
-    try { fs.copyFileSync(ckPath, path.join(tmp, 'Cookies')); }
+    try {
+      fs.copyFileSync(ckPath, path.join(tmp, 'Cookies'));
+      // Chromium WAL 模式会同时写 Cookies-wal / Cookies-shm；macOS 下无强制排他锁，不一起拷会漏掉刚写入的登录态
+      for (const suf of ['-wal', '-shm']) {
+        if (fs.existsSync(ckPath + suf)) fs.copyFileSync(ckPath + suf, path.join(tmp, 'Cookies' + suf));
+      }
+    }
     catch (e) { throw new Error('Cookies 库被占用 —— 请先完全退出汽水音乐客户端再试'); }
     const ck = {};
     if (process.platform === 'darwin') {
-      // 当前 Mac 版客户端未启用 Chromium Cookie 加密，值直接存于 value 列。
+      // 当前 Mac 版客户端未启用 Chromium Cookie 加密，值直接存于 value 列；若后续开启 v10/v11 加密则明确提示。
       const { DatabaseSync } = require('node:sqlite');
       const db = new DatabaseSync(path.join(tmp, 'Cookies'));
-      const rows = db.prepare('SELECT host_key, name, value FROM cookies').all();
-      db.close();
-      for (const r of rows) if (r.host_key === '.qishui.com' && r.value) ck[r.name] = r.value;
+      let rows;
+      try {
+        rows = db.prepare('SELECT host_key, name, value, encrypted_value FROM cookies').all();
+      } finally {
+        try { db.close(); } catch (e) { }
+      }
+      let hasEncryptedSession = false;
+      for (const r of rows) {
+        if (r.host_key !== '.qishui.com') continue;
+        if (r.value) {
+          ck[r.name] = r.value;
+        } else if (r.encrypted_value && r.encrypted_value.length) {
+          const buf = Buffer.from(r.encrypted_value);
+          const tag = buf.toString('latin1', 0, 3);
+          if (tag === 'v10' || tag === 'v11' || tag === 'v20') {
+            if (r.name === 'sessionid') hasEncryptedSession = true;
+          } else {
+            ck[r.name] = buf.toString('utf8');
+          }
+        }
+      }
+      if (!ck.sessionid && hasEncryptedSession) {
+        throw new Error('macOS 客户端 Cookies 已启用 Keychain 加密，当前暂不支持直接解密，请使用 _pc_cookie.json 兜底');
+      }
     } else {
       fs.copyFileSync(lsPath, path.join(tmp, 'LocalState.json'));
       const ls = JSON.parse(fs.readFileSync(path.join(tmp, 'LocalState.json'), 'utf8'));
@@ -531,8 +645,12 @@ async function refreshSessionFromClient() {
 
       const { DatabaseSync } = require('node:sqlite');
       const db = new DatabaseSync(path.join(tmp, 'Cookies'));
-      const rows = db.prepare('SELECT host_key, name, value, encrypted_value FROM cookies').all();
-      db.close();
+      let rows;
+      try {
+        rows = db.prepare('SELECT host_key, name, value, encrypted_value FROM cookies').all();
+      } finally {
+        try { db.close(); } catch (e) { }
+      }
 
       function dec(enc) {
         if (!enc || !enc.length) return '';
@@ -625,8 +743,9 @@ function loadSession() {
  *  · 登录态（_session.txt）是明文，不迁移，直接删 —— 重启后重新同步一次即可。
  *  · 只在旧目录**不是**当前数据目录时才动，免得把正在用的数据删掉。 */
 function cleanLegacyLayout() {
+  if (process.platform !== 'win32') return;
   try {
-    const legacy = path.join(APPDATA, 'luna_export');
+    const legacy = path.join(winAppDataRoot(), 'luna_export');
     const legacySoda = path.join(legacy, 'soda');
     const cur = path.resolve(dataDir());
     const inside = (p) => { const r = path.resolve(p); return r === cur || r.startsWith(cur + path.sep); };
@@ -668,15 +787,16 @@ async function tryResync(reason) {
 
 // ============================================================ 汽水 API
 function baseQuery() {
+  const plat = platformProfile();
   return {
     aid: APP_ID, app_name: 'luna_pc', region: 'cn', geo_region: 'cn', os_region: 'cn', sim_region: '',
     device_id: DEV.did, cdid: '', iid: DEV.iid, version_name: APP_VERSION, version_code: '30080000',
     channel: CHANNEL, build_mode: 'master', network_carrier: '', ac: 'wifi',
     tz_name: 'Asia/Shanghai', resolution: '',
     // macOS 客户端必须按 Mac 平台请求，否则 track_v2 会返回 200 空响应。
-    device_platform: process.platform === 'darwin' ? 'mac' : 'windows',
-    device_type: process.platform === 'darwin' ? 'Mac' : 'Windows',
-    os_version: 'Windows 11 Pro for Workstations', fp: DEV.did,
+    device_platform: plat.devicePlatform,
+    device_type: plat.deviceType,
+    os_version: plat.osVersion, fp: DEV.did,
   };
 }
 function buildUrl(p) {
@@ -705,7 +825,13 @@ function req(url, { method = 'GET', headers = {}, body = null } = {}) {
     r.end();
   });
 }
-const reqJson = async (url, opt) => JSON.parse((await req(url, opt)).buf.toString());
+const reqJson = async (url, opt) => {
+  const r = await req(url, opt);
+  const txt = r.buf.toString();
+  if (!txt.trim()) throw new Error('上游返回空响应 (HTTP ' + r.status + ')');
+  try { return JSON.parse(txt); }
+  catch (e) { throw new Error('上游响应非 JSON (HTTP ' + r.status + '): ' + txt.slice(0, 120)); }
+};
 
 async function rpcPostOnce(p, body) {
   const url = buildUrl(p);
@@ -1200,26 +1326,29 @@ async function ensureAudio(trackId) {
 
 // ============================================================ 曲库来源
 function readQueueCache() {
-  const p = path.join(APPDATA, 'SodaMusic', 'LunaStorage', 'QueueCache');
-  if (!fs.existsSync(p)) return [];
-  const d = fs.readFileSync(p);
-  if (d.subarray(0, 4).toString() !== 'LUNA') return [];
-  const j = JSON.parse(zlib.gunzipSync(d.subarray(4)).toString('utf8'));
-  const out = [];
-  for (const [k, v] of Object.entries(j)) {
-    for (const pl of (v.playables || [])) {
-      const t = pl.track || {};
-      if (!t.id) continue;
-      out.push({
-        id: String(t.id), name: t.name,
-        artists: (t.artists || []).map(a => a.name),
-        artistIds: (t.artists || []).map(a => String(a.id)),
-        album: (t.album || {}).name || '', albumId: String((t.album || {}).id || ''),
-        cover: rawCoverOf(t), duration: t.duration || 0,
-      });
+  for (const root of clientDataRoots()) {
+    const p = path.join(root, 'SodaMusic', 'LunaStorage', 'QueueCache');
+    if (!fs.existsSync(p)) continue;
+    const d = fs.readFileSync(p);
+    if (d.subarray(0, 4).toString() !== 'LUNA') return [];
+    const j = JSON.parse(zlib.gunzipSync(d.subarray(4)).toString('utf8'));
+    const out = [];
+    for (const [k, v] of Object.entries(j)) {
+      for (const pl of (v.playables || [])) {
+        const t = pl.track || {};
+        if (!t.id) continue;
+        out.push({
+          id: String(t.id), name: t.name,
+          artists: (t.artists || []).map(a => a.name),
+          artistIds: (t.artists || []).map(a => String(a.id)),
+          album: (t.album || {}).name || '', albumId: String((t.album || {}).id || ''),
+          cover: rawCoverOf(t), duration: t.duration || 0,
+        });
+      }
     }
+    return out;
   }
-  return out;
+  return [];
 }
 
 function normTrack(raw) {
@@ -1279,7 +1408,7 @@ async function fetchRecommendedPlaylists(n) {
  * 想少拉就设环境变量 `SODA_SQUARE_PAGES`（独立运行才认，见「配置」一节的说明）。
  */
 const SQUARE_PAGE = 20;
-const SQUARE_MAX_PAGES = Math.max(1, parseInt(process.env.SODA_SQUARE_PAGES || '6', 10));
+let SQUARE_MAX_PAGES = Math.max(1, parseInt(process.env.SODA_SQUARE_PAGES || '6', 10));
 
 async function fetchPlaylistSquare(maxPages) {
   const pages = Math.max(1, maxPages || SQUARE_MAX_PAGES);
@@ -1334,9 +1463,9 @@ async function fetchPlaylistTracks(pid) {
   return out;
 }
 
-const FEED_CONCURRENCY = parseInt(process.env.FEED_CONCURRENCY || '5', 10);    // 并发抓取（每次请求都要过一遍原生签名，太激进会让整机跟着抖）
+let FEED_CONCURRENCY = parseInt(process.env.FEED_CONCURRENCY || '5', 10);    // 并发抓取（每次请求都要过一遍原生签名，太激进会让整机跟着抖）
 const FEED_BATCH = 6;                                   // 汽水 feed 每次固定返 6 首
-const FEED_MAX_COUNT = parseInt(process.env.FEED_MAX || '300', 10);  // 单次给到歌单的上限
+let FEED_MAX_COUNT = parseInt(process.env.FEED_MAX || '300', 10);  // 单次给到歌单的上限
 
 /**
  * 推荐流 = 一个「只增不减、会话内不重复」的滚动池。
@@ -2992,7 +3121,16 @@ async function start(opts = {}) {
     EMBEDDED = true;
     HOST = '127.0.0.1';
     PORT = 4533;
+    USER = 'soda';
     SECRET = '';
+    QUALITY = 'best';
+    MIN_ALBUM_TRACKS = 1;
+    MIN_ARTIST_TRACKS = 1;
+    FEED_PAGES = 12;
+    MAX_CACHE_BYTES = 2048 * 1024 * 1024;
+    SQUARE_MAX_PAGES = 6;
+    FEED_CONCURRENCY = 5;
+    FEED_MAX_COUNT = 300;
   }
   /**
    * 局域网模式：允许**手机**连进来（椒盐改包 / 其它 Subsonic 客户端）。

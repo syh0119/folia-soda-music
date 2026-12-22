@@ -15,14 +15,14 @@
 
 - **Folia 0.8.0 或以上**（需要宿主支持 **Folium 2 音源架构**（`folium.sources`），
   以及 `api.storage.paths` 来拿数据/缓存目录；更早的版本模组会拒绝启动并说明原因）
-- 装好并登录 **汽水音乐 PC 客户端**
+- 装好并登录 **汽水音乐桌面客户端**（支持 Windows / macOS）
 
 模组要用客户端的登录态和签名模块 —— 这两样都不随模组分发，会从你的客户端安装目录自动探测，装过并跑过一次就能找到。
 
 ## 安装
 
 1. Folia → **设置 → 实验室** → 打开「模组系统」
-2. 把 `soda-music` 文件夹拷到 `%APPDATA%\Folia\mods\`
+2. 把 `soda-music` 文件夹拷到 Folia 模组目录（Windows 为 `%APPDATA%\Folia\mods\`，macOS 为 `~/Library/Application Support/Folia/mods/`）
 3. 模组面板里启用「汽水音乐」→ 弹窗点确认
 
 等几秒。它会自己完成：起服务 → 同步登录态 → 拉曲库 → 把书库的 **Navidrome（NAVI）页签**指到本机。
@@ -129,9 +129,9 @@
 | 本机 HTTP 服务（默认 `127.0.0.1:4533`） | 给宿主当 Navidrome/Subsonic 音源 | 只监听回环地址；只接受 `Host` 为 `127.0.0.1/localhost` 且端口匹配的请求；不发任何 CORS 头 |
 | 随机密钥鉴权 | `/rest/*`（数据面） | 首次运行生成、存在数据目录 `auth.json`（0600）；不再是固定口令 |
 | 每次启动随机的令牌 | `/api/*` 与设置页（控制面） | 只经 rpc 交给本模组自己的 client，不落盘、不进对外 URL |
-| 加载汽水客户端自带的原生模块 | 请求签名 / 设备序列号 / 解 spade 密钥 | `bdms.node` / `device.node` / `metasecml.dll`，**不随模组分发**；**在独立子进程里加载**（`native-host.cjs`），不进宿主主进程、也不改主进程的 `PATH` / 工作目录 |
-| PowerShell | 调 DPAPI 解开 Chromium `Cookies` 的加密主密钥 | 一次性；登录态同步时才会跑 |
-| `reg query` | 客户端启动日志里找不到安装目录时，回退读注册表卸载项来定位 | 只读 |
+| 加载汽水客户端自带的原生模块 | 请求签名 / 设备序列号 / 解 spade 密钥 | Windows 为 `bdms.node` / `device.node` / `metasecml.dll`，macOS 为 `bdms.node` / `device.node`（无需 `metasecml.dll`），**不随模组分发**；**在独立子进程里加载**（`native-host.cjs`），不进宿主主进程、也不改主进程的 `PATH` / 工作目录 |
+| PowerShell（仅 Windows） | 调 DPAPI 解开 Chromium `Cookies` 的加密主密钥 | 一次性；登录态同步时才会跑；macOS 不调用 |
+| `reg query`（仅 Windows） | 客户端启动日志里找不到安装目录时，回退读注册表卸载项来定位 | 只读；macOS 改查 `/Applications` 与 `~/Applications` |
 | 联网 | 调 `api.qishui.com` | 用该客户端的 UA；首次会以本机序列号注册一个设备身份（存在数据目录 `device.json`） |
 | 写宿主设置 | `navidrome_config` / `navidrome_enabled` / `active_online_provider_id` / `visualizer_frame_rate` / `soda_music_release_hint_v1` | 这是**唯一**会改宿主配置的地方：前三个用于「把书库的 Navidrome 指到本机 / 交还音源」，`visualizer_frame_rate` 是「锁定帧率」功能（和宿主设置页改的是同一个键），最后一个是「只提示一次」的标记。Navidrome 那几项默认只在你还没配过、或本来就指向本机时才写，可在设置里关掉。写进去的密码是本机随机密钥，不是你的任何账号密码 |
 | 注册 Folium 2 音源（`sources` 里声明 id `soda`） | 让宿主在音源切换器 / 搜索 / 播放 / 歌词里认出「汽水音乐」 | 正式接口（`folium.sources.register`）；歌曲 ref 由**宿主**铸造，模组不自己造 ref |
